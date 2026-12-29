@@ -3,9 +3,13 @@
 An unofficial prototype on top of [Nexus](https://github.com/nexus-xyz/nexus), the open-source coding agent.
 The agent fixes something in an Android app, then checks it on the phone by itself. You watch it live, and take over when you want.
 
-![The agent opens the checkout on the phone, fixes a button nobody can read, installs the app again and checks it](media/agent-uses-the-phone.gif)
+## How it works, in 40 seconds
 
-*This is a rehearsal. The Nexus engine and the Android 16 emulator are real. The agent follows a script, and the shop is made up. [Video in full quality](media/agent-uses-the-phone.mp4).*
+![Nine steps: tap the phone, pick what looks wrong, say what you want, or ask the agent; it asks first, uses the phone, fixes the code, installs the app and checks it](media/how-it-works.gif)
+
+[The same as a video](media/how-it-works.mp4), and [the agent's part without cuts](media/agent-uses-the-phone.mp4).
+
+*The Nexus engine (from step 4) and the Android 16 emulator are real. The sessions and the shop are made up, and the agent follows a script.*
 
 ## Why
 
