@@ -1,0 +1,5 @@
+<resources>
+  <item type="id" name="checkout"/>
+  <item type="id" name="pay"/>
+  <item type="id" name="total"/>
+</resources>

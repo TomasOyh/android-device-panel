@@ -1,0 +1,1498 @@
+From 92c671cbe11638def6af6aa67a1c59a78782842d Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Tom=C3=A1s=20Oyhanart?=
+ <71292726+TomasOyh@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 20:50:21 +0000
+Subject: [PATCH 2/2] feat(engine, desktop-next): the agent uses the phone
+ beside the session
+
+The same way as the Browser: its tools are on the nexus_browser server, the app
+answers them, and the person allows a device once for a session, sees each
+press, and takes it back. A press that pays asks each time. Passwords, cards
+and IDs are the person's to type.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_019DYhr9eQWoWGDqbAbcdYsP
+---
+ apps/desktop-next/dev/desktop/device.ts       |  43 ++-
+ apps/desktop-next/dev/desktop/phone/adb.mjs   |   4 +-
+ .../src/main/device/agent.test.ts             | 144 ++++++++
+ apps/desktop-next/src/main/device/agent.ts    | 347 ++++++++++++++++++
+ apps/desktop-next/src/main/device/index.ts    | 113 +++++-
+ .../src/main/device/parse.test.ts             |  26 +-
+ apps/desktop-next/src/main/device/parse.ts    |  94 ++++-
+ apps/desktop-next/src/main/index.ts           |  10 +-
+ .../renderer/src/features/device/Agent.tsx    |  59 +++
+ .../renderer/src/features/device/Device.tsx   |  14 +-
+ .../renderer/src/features/device/Screen.tsx   |  28 +-
+ .../renderer/src/features/device/register.ts  |   3 +-
+ .../src/renderer/src/models/device.ts         |  33 ++
+ .../src/renderer/src/models/start.ts          |   2 +
+ .../renderer/src/models/workbench/follow.ts   |   2 +-
+ .../src/shared/contract/device.ts             |  32 ++
+ crates/nexus-host/src/cloud_browser/mod.rs    |  11 +-
+ crates/nexus-host/src/v2/tools.rs             |   5 +-
+ crates/nexus-workbench/src/browser_routing.rs |   5 +
+ .../src/browser_routing/instructions.txt      |   1 +
+ .../src/browser_routing/server.rs             |   3 +-
+ .../src/browser_routing/server_tests.rs       |  16 +-
+ .../src/browser_routing/tools.rs              |  23 +-
+ crates/nexus-workbench/src/driver.rs          |   3 +
+ .../src/mcp_servers/antigravity_grants.rs     |   3 +
+ .../tests/fixtures/grok-session-rules.txt     |   1 +
+ 26 files changed, 966 insertions(+), 59 deletions(-)
+ create mode 100644 apps/desktop-next/src/main/device/agent.test.ts
+ create mode 100644 apps/desktop-next/src/main/device/agent.ts
+ create mode 100644 apps/desktop-next/src/renderer/src/features/device/Agent.tsx
+ create mode 100644 apps/desktop-next/src/renderer/src/models/device.ts
+
+diff --git a/apps/desktop-next/dev/desktop/device.ts b/apps/desktop-next/dev/desktop/device.ts
+index e6daba444..a7ac35980 100644
+--- a/apps/desktop-next/dev/desktop/device.ts
++++ b/apps/desktop-next/dev/desktop/device.ts
+@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
+ import { chmod, mkdir, readFile, symlink, writeFile } from 'node:fs/promises'
+ import { join, resolve } from 'node:path'
+ import type { Page } from 'playwright-core'
+-import { type Check, type Checks, until } from './lab'
++import { type Check, type Checks, pause, until } from './lab'
+ 
+ // The phone beside a session, with a made-up phone (dev/desktop/phone/adb.mjs).
+ 
+@@ -135,4 +135,45 @@ export const device: Checks = {
+     },
+     { state: 'none' },
+   ),
++  'device: the agent asks, uses the phone while the person watches, and they take it back': onPhone(async ({ page, base, fake }) => {
++    await shows(page, BLUE)
++    const agent = await fake.agent(base)
++    const use = (tool: string, args: object = {}) => agent.tool(SESSION, tool, args)
++    const allow = async (button: string) => {
++      const press = page.getByRole('button', { name: button, exact: true })
++      await press.waitFor()
++      // The card takes no press that was on its way when it came up.
++      await pause(700)
++      await press.click()
++    }
++    const read = use('device_read')
++    await page.getByRole('region', { name: 'The agent wants to use a device' }).waitFor()
++    assert.equal(await told(base), '')
++    await allow('Allow')
++    const { elements } = (await read) as { elements: { ref: string; text?: string; presses?: boolean }[] }
++    const checkout = elements.find(({ text, presses }) => presses && text === 'Check out')!
++    const tapped = use('device_tap', { element: checkout.ref })
++    await page.getByTestId('agent-touch').waitFor()
++    assert.deepEqual(await tapped, { result: 'Tapped “Check out”' })
++    await shows(page, PALE)
++    assert.match(await told(base), /^tap 540 2187$/m)
++    assert.ok(String((await use('device_screenshot')).data).length > 1_000)
++
++    assert.deepEqual(await use('device_type', { text: 'SALE 5' }), { result: 'Typed' })
++    assert.match(await told(base), /^text SALE%s5$/m)
++    // A button that pays asks each time.
++    const pay = use('device_tap', { x: 0.5, y: 0.91 })
++    await page.getByRole('heading', { name: 'Press “Pay $227” on Pixel 8?' }).waitFor()
++    await allow('Press once')
++    assert.deepEqual(await pay, { result: 'Tapped “Pay $227”' })
++    assert.match(String((await use('device_open', { app: 'com.nobody.home' })).error), /not installed/)
++    await use('device_open', { app: 'com.acme.shop' })
++    await shows(page, BLUE)
++
++    await page.getByRole('button', { name: 'Take over' }).click()
++    const refused = use('device_key', { key: 'back' })
++    await allow('Don’t allow'.replace('’', "'"))
++    assert.match(String((await refused).error), /did not allow this device/)
++    assert.doesNotMatch(await told(base), /BACK/)
++  }),
+ }
+diff --git a/apps/desktop-next/dev/desktop/phone/adb.mjs b/apps/desktop-next/dev/desktop/phone/adb.mjs
+index 55b4f273e..30112774f 100755
+--- a/apps/desktop-next/dev/desktop/phone/adb.mjs
++++ b/apps/desktop-next/dev/desktop/phone/adb.mjs
+@@ -12,7 +12,7 @@ const args = process.argv.slice(2)
+ 
+ const node = (attrs, inside = '') => `<node ${Object.entries({ text: '', 'resource-id': '', class: 'android.view.View', package: 'com.acme.shop', 'content-desc': '', clickable: 'false', password: 'false', ...attrs }).map(([name, value]) => `${name}="${value}"`).join(' ')}>${inside}</node>`
+ const button = (id, text) => node({ 'resource-id': `com.acme.shop:id/${id}`, class: 'android.widget.Button', clickable: 'true', bounds: '[60,2106][1020,2268]' }, node({ text, class: 'android.widget.TextView', bounds: '[420,2150][660,2220]' }))
+-const SCREENS = { cart: button('checkout', 'Check out'), checkout: button('pay', 'Pay $227') }
++const SCREENS = { cart: button('checkout', 'Check out'), checkout: node({ 'resource-id': 'com.acme.shop:id/promo', class: 'android.widget.EditText', focused: 'true', hint: 'Promo code', bounds: '[60,1200][1020,1300]' }) + button('pay', 'Pay $227') }
+ const screen = () => get('screen', 'cart')
+ 
+ if (args[0] === 'devices') {
+@@ -24,6 +24,8 @@ if (args[0] === 'devices') {
+ const words = [...args[3].matchAll(/'((?:[^']|'\\'')*)'(?= |$)/g)].map(([, word]) => word.replaceAll("'\\''", "'"))
+ const [program, ...rest] = words
+ if (program === 'dumpsys') console.log('  init=1080x2400 420dpi cur=1080x2400 app=1080x2400')
++else if (program === 'cmd') console.log(rest.at(-1) === 'com.acme.shop' ? 'priority=0 match=0x108000\ncom.acme.shop/.Shop' : 'No activity found')
++else if (program === 'am') writeFileSync(file('screen'), 'cart')
+ else if (program === 'screencap') process.stdout.write(readFileSync(join(here, `${screen()}.png`)))
+ else if (program === 'uiautomator') process.stdout.write(`<?xml version='1.0' encoding='UTF-8' standalone='yes' ?><hierarchy rotation="0">${node({ class: 'android.widget.FrameLayout', bounds: '[0,0][1080,2400]' }, SCREENS[screen()])}</hierarchy>UI hierchary dumped to: /dev/tty`)
+ else if (program === 'input') {
+diff --git a/apps/desktop-next/src/main/device/agent.test.ts b/apps/desktop-next/src/main/device/agent.test.ts
+new file mode 100644
+index 000000000..f4164d481
+--- /dev/null
++++ b/apps/desktop-next/src/main/device/agent.test.ts
+@@ -0,0 +1,144 @@
++import { beforeEach, expect, it, vi } from 'vitest'
++import type { Device, DeviceAct, DeviceAgent } from '@shared/contract'
++import { type Around, paysFor, type Phone, PhoneAgent, secretIn } from './agent'
++import type { Part } from './parse'
++
++vi.mock('electron', () => ({ app: { isPackaged: true, getAppPath: () => '/' } }))
++
++const PHONE: Device = { id: 'emulator-5554', name: 'Android emulator', kind: 'emulator', state: 'ready' }
++const part = (more: Partial<Part>): Part => ({ id: '', type: 'android.widget.TextView', text: '', description: '', app: 'com.acme.shop', box: { x: 0.1, y: 0.1, width: 0.2, height: 0.1 }, presses: false, scrolls: false, field: false, focused: false, password: false, hint: '', checked: null, enabled: true, ...more })
++const button = (id: string, text: string, y = 0.8) => part({ id: `com.acme.shop:id/${id}`, type: 'android.widget.Button', text, presses: true, box: { x: 0, y, width: 1, height: 0.1 } })
++const field = (id: string, more: Partial<Part> = {}) => part({ id: `com.acme.shop:id/${id}`, type: 'android.widget.EditText', field: true, presses: true, ...more })
++
++let devices: Device[]
++let screen: Part[]
++let acts: DeviceAct[]
++let states: DeviceAgent[]
++let told: string[]
++let agent: PhoneAgent
++const stop = vi.fn()
++const never = new AbortController().signal
++const run = (tool: string, args: object = {}, over = never) => agent.run(tool, args as Record<string, unknown>, over)
++const asked = () => vi.waitFor(() => (expect(agent.state.ask).not.toBeNull(), agent.state.ask!))
++async function allowed() {
++  const read = run('device_read')
++  agent.say('allow', (await asked()).id)
++  return read
++}
++
++beforeEach(() => {
++  devices = [PHONE]
++  screen = [button('checkout', 'Check out')]
++  acts = []
++  states = []
++  told = []
++  stop.mockClear()
++  const phone: Phone = {
++    list: async () => devices,
++    act: async (_device, act) => void acts.push(act),
++    open: async () => {},
++    picture: async () => 'AAAA',
++    parts: async () => ({ parts: screen, size: { width: 1080, height: 2400 } }),
++  }
++  const around: Around = { changed: (state) => states.push(state), show: () => {}, tell: (words) => told.push(words), stopSession: stop }
++  agent = new PhoneAgent('s', phone, around)
++})
++
++it('sees nothing before the person says yes, and a no is a no', async () => {
++  expect(await run('device_list')).toEqual({ devices: [{ device: PHONE.id, name: PHONE.name, kind: 'emulator', ready: true, agentAllowed: false }] })
++  const read = run('device_read')
++  const ask = await asked()
++  expect(told).toEqual(['The agent wants to use Android emulator.'])
++  // An answer to another question allows nothing.
++  agent.say('allow', 'another')
++  agent.say('buy', ask.id)
++  expect(agent.state.ask?.id).toBe(ask.id)
++  agent.say('deny', ask.id)
++  await expect(read).rejects.toThrow('did not allow this device')
++  expect(agent.state.allowed).toBe(false)
++})
++it('taps what it read, where it is now', async () => {
++  expect(await allowed()).toMatchObject({ app: 'com.acme.shop', elements: [{ ref: 'e1', type: 'Button', text: 'Check out', x: 0.5, y: 0.85, presses: true }] })
++  screen = [button('checkout', 'Check out', 0.5)]
++  expect(await run('device_tap', { element: 'e1' })).toEqual({ result: 'Tapped “Check out”' })
++  expect(acts).toEqual([{ kind: 'tap', x: 0.5, y: 0.55 }])
++  expect(agent.state.touch).toEqual({ x: 0.5, y: 0.55, count: 1 })
++  screen = [button('pay', 'Pay')]
++  await expect(run('device_tap', { element: 'e1' })).rejects.toThrow('not on the screen any more')
++  await expect(run('device_tap', { element: 'e9' })).rejects.toThrow('Use device_read first')
++  await expect(run('device_tap', { x: 2, y: 0 })).rejects.toThrow('from 0 to 1')
++  expect(acts).toHaveLength(1)
++})
++it('asks before a button that pays, also when it is pressed by its place, and not when the button changed since', async () => {
++  screen = [button('pay', 'Pay $227')]
++  await allowed()
++  const tap = run('device_tap', { x: 0.5, y: 0.85 })
++  const ask = await asked()
++  expect(ask).toMatchObject({ kind: 'purchase', button: 'Pay $227', price: '$227' })
++  expect(acts).toEqual([])
++  screen = [button('pay', 'Pay $900')]
++  agent.say('buy', ask.id)
++  await expect(tap).rejects.toThrow('changed after the person said yes')
++  expect(acts).toEqual([])
++  const again = run('device_tap', { x: 0.5, y: 0.85 })
++  agent.say('buy', (await asked()).id)
++  await again
++  expect(acts).toHaveLength(1)
++})
++it('never types a password, whether it names the field or the field has the focus', async () => {
++  screen = [field('password', { password: true }), field('name', { focused: true })]
++  await allowed()
++  await expect(run('device_type', { element: 'e1', text: 'x' })).rejects.toThrow('asks for a password')
++  expect(agent.state.handOver).toBe('a password')
++  expect(acts).toEqual([])
++  await run('device_type', { text: 'Ana' })
++  expect(acts).toEqual([{ kind: 'text', text: 'Ana' }])
++  expect(agent.state.handOver).toBeNull()
++  // The app moves the focus by itself.
++  screen = [field('password', { password: true, focused: true })]
++  await expect(run('device_type', { text: 'x' })).rejects.toThrow('asks for a password')
++  screen = [button('checkout', 'Check out')]
++  await expect(run('device_type', { text: 'x' })).rejects.toThrow('No field has the focus')
++  expect(acts).toHaveLength(1)
++})
++it('stops at once when the person takes over, and asks again after', async () => {
++  await allowed()
++  agent.say('take-over')
++  expect(agent.state).toMatchObject({ allowed: false, doing: null })
++  const tap = run('device_tap', { element: 'e1' })
++  await asked()
++  agent.say('stop')
++  await expect(tap).rejects.toThrow('took the device back')
++  expect(stop).toHaveBeenCalledOnce()
++  expect(acts).toEqual([])
++})
++it('does nothing more when the agent does not wait any more', async () => {
++  const over = new AbortController()
++  const read = run('device_read', {}, over.signal)
++  await asked()
++  over.abort()
++  await expect(read).rejects.toThrow('over')
++  expect(agent.state.ask).toBeNull()
++})
++it('does not guess between two devices', async () => {
++  devices = [PHONE, { ...PHONE, id: 'R5CT', name: 'Pixel 8', kind: 'phone' }]
++  await expect(run('device_read')).rejects.toThrow('Name one')
++  const read = run('device_read', { device: 'R5CT' })
++  agent.say('allow', (await asked()).id)
++  await read
++  // A yes is for one device.
++  const other = run('device_read', { device: PHONE.id })
++  agent.say('deny', (await asked()).id)
++  await expect(other).rejects.toThrow('did not allow')
++  devices = [{ ...PHONE, state: 'ask' }]
++  await expect(run('device_read')).rejects.toThrow('allow USB debugging')
++  devices = []
++  await expect(run('device_read')).rejects.toThrow('No Android device')
++})
++it('knows a secret field and a payment by the words of the app', () => {
++  expect(secretIn(field('cardNumber'))).toBe('a card number')
++  expect(secretIn(field('q', { hint: 'Passport' }))).toBe('an ID number')
++  expect(secretIn(field('email'))).toBeNull()
++  expect(paysFor(button('x', 'Place order'))).toMatchObject({ sure: true })
++  expect(paysFor(button('x', 'Check out'))).toBeNull()
++})
+diff --git a/apps/desktop-next/src/main/device/agent.ts b/apps/desktop-next/src/main/device/agent.ts
+new file mode 100644
+index 000000000..bcf155d02
+--- /dev/null
++++ b/apps/desktop-next/src/main/device/agent.ts
+@@ -0,0 +1,347 @@
++import type { DeviceAct, DeviceAgent, DeviceAsk, DeviceSay, Device, Size } from '@shared/contract'
++import { showHidden } from '@shared/links'
++import { purchaseOf, secretOf } from '../web/rules'
++import type { Part } from './parse'
++
++// The agent on a phone, by the Browser's rules (src/main/web/agent.ts). It starts with no permission. The person gives
++// it one device for one session, and takes it back at any time. Passwords, cards and IDs are theirs to type, and a
++// button that says it pays asks each time.
++
++const DECLINED = 'The person did not allow this device. Do not use adb or another tool as a substitute.'
++const UNANSWERED = 'Nobody answered within ten minutes. Ask again when the person returns.'
++const TOOK_OVER = 'The person took the device back.'
++const OVER = 'The request is over.'
++const NO_DEVICE = 'No Android device is ready. Ask the person to connect a phone or start an emulator.'
++const CHANGED = 'That element is not on the screen any more. Use device_read again.'
++const ANSWER_IN = 10 * 60_000
++/** An app needs a moment to draw what a press opened. */
++const SETTLES = 350
++/** The engine takes no larger answer. */
++const LARGEST = 1_000_000
++
++/** What the agent needs of the phone. The tests have their own. */
++export interface Phone {
++  list(): Promise<Device[]>
++  act(device: string, act: DeviceAct): Promise<void>
++  open(device: string, app: string): Promise<void>
++  picture(device: string, most: number): Promise<string>
++  parts(device: string): Promise<{ parts: Part[]; size: Size }>
++}
++export interface Around {
++  changed(state: DeviceAgent): void
++  /** Shows the device beside the session. */
++  show(device: string): void
++  /** Tells a person who looks elsewhere. */
++  tell(words: string): void
++  stopSession(): void
++}
++
++type Args = Record<string, unknown>
++const KEYS = ['back', 'home', 'recents', 'enter', 'delete', 'wake'] as const
++/** Where the finger goes. To see what is below, it goes up. */
++const SCROLLS: Record<string, [from: [number, number], to: [number, number]]> = {
++  down: [[0.5, 0.75], [0.5, 0.25]],
++  up: [[0.5, 0.25], [0.5, 0.75]],
++  right: [[0.8, 0.5], [0.2, 0.5]],
++  left: [[0.2, 0.5], [0.8, 0.5]],
++}
++const TOOLS = ['device_list', 'device_read', 'device_screenshot', 'device_tap', 'device_type', 'device_scroll', 'device_key', 'device_open']
++export const isDeviceTool = (tool: string) => tool.startsWith('device_')
++
++const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
++/** The app writes it, so what hides in it is shown. */
++const nameOf = ({ text, description }: Part) => showHidden(text || description).replace(/\s+/g, ' ').replace(/^(.{60}).+$/u, '$1…')
++const quote = (part: Part) => (nameOf(part) ? ` “${nameOf(part)}”` : '')
++const middle = ({ box }: Part) => ({ x: inside(box.x + box.width / 2), y: inside(box.y + box.height / 2) })
++const inside = (value: number) => Math.min(0.999, Math.max(0.001, value))
++const round = (value: number) => Math.round(value * 1_000) / 1_000
++
++/** Null: the agent may type here. */
++export function secretIn(part: Part) {
++  if (part.password) return 'a password'
++  const id = part.id.split('/').at(-1) ?? ''
++  return secretOf({ type: '', autocomplete: '', name: '', id, label: part.description, placeholder: part.hint })
++}
++/** What a press says that it buys. The browser's words, on what the button and its label say. */
++export function paysFor(part: Part) {
++  const page = { url: '', title: '', card: false, priced: false, fields: [] }
++  return purchaseOf({ text: part.text, label: part.description, title: '', outer: '', submits: false, fills: part.field, near: '', totals: '', page })
++}
++
++export class PhoneAgent {
++  /** Goes up when the person takes the device back: work from before then stops. */
++  #epoch = 0
++  #answer: ((say: DeviceSay | null) => void) | undefined
++  /** The devices it has a yes for. */
++  #yes = new Set<string>()
++  /** What `device_read` said last, for the refs. */
++  #read: { device: string; parts: Part[] } | null = null
++  /** One call after the other: a tap must not land on another call's screen. */
++  #last: Promise<unknown> = Promise.resolve()
++  #quiet: NodeJS.Timeout | undefined
++  state: DeviceAgent
++
++  constructor(
++    session: string,
++    private readonly phone: Phone,
++    private readonly around: Around,
++  ) {
++    this.state = { session, device: null, allowed: false, doing: null, ask: null, handOver: null, touch: null }
++  }
++
++  #set(change: Partial<DeviceAgent>) {
++    this.state = { ...this.state, ...change }
++    this.around.changed(this.state)
++  }
++
++  /** What a tool gives back. `over`: the agent does not wait any more. */
++  async run(tool: string, args: Args, over: AbortSignal): Promise<unknown> {
++    const turn = this.#last.then(() => this.#run(tool, args, over))
++    this.#last = turn.catch(() => {})
++    return turn
++  }
++
++  async #run(tool: string, args: Args, over: AbortSignal): Promise<unknown> {
++    if (!TOOLS.includes(tool)) throw new Error('Unknown device tool.')
++    const epoch = this.#epoch
++    const check = () => {
++      if (over.aborted) throw new Error(OVER)
++      if (epoch !== this.#epoch) throw new Error(TOOK_OVER)
++    }
++    check()
++    const devices = await this.phone.list()
++    if (tool === 'device_list') return { devices: devices.map(({ id, name, kind, state }) => ({ device: id, name, kind, ready: state === 'ready', agentAllowed: this.#yes.has(id) })) }
++
++    const device = this.#which(devices, args.device)
++    const { id, name, kind } = device
++    this.#set({ device: { id, name, kind }, allowed: this.#yes.has(id) })
++    this.around.show(id)
++    if (!this.#yes.has(id)) {
++      await this.#ask({ kind: 'control' }, over)
++      check()
++      this.#yes.add(id)
++      this.#set({ allowed: true })
++    }
++    clearTimeout(this.#quiet)
++    try {
++      const answer = await this.#act(tool, id, args, check, over)
++      check()
++      if (JSON.stringify(answer).length > LARGEST) throw new Error('The answer is too large.')
++      return answer
++    } finally {
++      // The next call follows in a moment: what it does stays readable until then.
++      this.#quiet = setTimeout(() => this.#set({ doing: null }), 2_500)
++    }
++  }
++
++  #which(devices: Device[], asked: unknown): Device {
++    const ready = devices.filter(({ state }) => state === 'ready')
++    if (asked !== undefined) {
++      const found = ready.find(({ id }) => id === asked)
++      if (!found) throw new Error('That device is not ready. Use device_list.')
++      return found
++    }
++    const used = ready.find(({ id }) => id === this.state.device?.id)
++    if (used) return used
++    if (ready.length > 1) throw new Error('Several devices are connected. Name one from device_list.')
++    if (!ready[0]) throw new Error(devices.some(({ state }) => state === 'ask') ? 'The phone asks the person to allow this computer. Ask them to unlock it and allow USB debugging.' : NO_DEVICE)
++    return ready[0]
++  }
++
++  async #act(tool: string, device: string, args: Args, check: () => void, over: AbortSignal): Promise<unknown> {
++    const doing = (words: string) => this.#set({ doing: words })
++    if (tool === 'device_read') {
++      doing('Reading the screen')
++      const { parts, size } = await this.phone.parts(device)
++      this.#read = { device, parts }
++      return { app: parts.findLast(({ app }) => app && app !== 'com.android.systemui')?.app ?? '', screen: size, elements: parts.map(said) }
++    }
++    if (tool === 'device_screenshot') {
++      doing('Taking a screenshot')
++      return { mediaType: 'image/jpeg', data: await this.phone.picture(device, LARGEST - 1_000) }
++    }
++    if (tool === 'device_key') {
++      const key = KEYS.find((one) => one === args.key)
++      if (!key) throw new Error(`The keys are ${KEYS.join(', ')}.`)
++      doing(`Pressing ${key}`)
++      if (key === 'enter') await this.#noSecretFocused(device)
++      check()
++      return this.#did(device, { kind: 'key', key }, `Pressed ${key}`)
++    }
++    if (tool === 'device_open') {
++      const { app } = args
++      if (typeof app !== 'string' || !/^[a-z]\w*(\.\w+)+$/i.test(app) || app.length > 200) throw new Error('Give the package name of an app, such as com.example.app.')
++      doing(`Opening ${app}`)
++      await this.phone.open(device, app)
++      await wait(SETTLES * 2)
++      return { result: `Opened ${app}` }
++    }
++
++    if (tool === 'device_scroll') {
++      const way = typeof args.direction === 'string' && Object.hasOwn(SCROLLS, args.direction) ? SCROLLS[args.direction]! : undefined
++      if (!way) throw new Error('A direction is up, down, left or right.')
++      const box = args.element === undefined ? { x: 0, y: 0, width: 1, height: 1 } : (await this.#find(device, args.element)).box
++      const place = ([x, y]: [number, number]): [number, number] => [inside(box.x + box.width * x), inside(box.y + box.height * y)]
++      const [from, to] = [place(way[0]), place(way[1])]
++      doing(`Scrolling ${String(args.direction)}`)
++      check()
++      this.#touch(from, to)
++      return this.#did(device, { kind: 'swipe', from, to, ms: 300 }, `Scrolled ${String(args.direction)}`)
++    }
++
++    if (tool === 'device_tap') {
++      const byPlace = args.element === undefined
++      const { x, y } = args
++      if (byPlace && !(typeof x === 'number' && typeof y === 'number' && x >= 0 && x <= 1 && y >= 0 && y <= 1)) throw new Error('Give an element from device_read, or x and y from 0 to 1.')
++      doing('Looking for the element')
++      const find = () => (byPlace ? this.#at(device, x as number, y as number) : this.#find(device, args.element))
++      let part = await find()
++      const pays = part && paysFor(part)
++      if (part && pays) {
++        await this.#ask({ kind: 'purchase', button: nameOf(part), price: pays.price }, over)
++        check()
++        const now = await find()
++        if (!now || !same(now, part)) throw new Error('The screen changed after the person said yes, so nothing was pressed. Read it again.')
++        part = now
++      }
++      check()
++      if (part && !part.enabled) throw new Error(`The element${quote(part)} is off, so a tap does nothing.`)
++      const at = byPlace ? { x: inside(x as number), y: inside(y as number) } : middle(part!)
++      doing(`Tapping${part ? quote(part) : ''}`)
++      this.#touch([at.x, at.y])
++      return this.#did(device, { kind: 'tap', ...at }, `Tapped${part ? quote(part) : ''}`)
++    }
++
++    // device_type
++    const { text } = args
++    if (typeof text !== 'string' || !text || text.length > 2_000) throw new Error('Text is required, 2,000 characters at most.')
++    doing('Typing')
++    if (args.element !== undefined) {
++      const field = await this.#find(device, args.element)
++      this.#mayType(field)
++      check()
++      const at = middle(field)
++      this.#touch([at.x, at.y])
++      await this.phone.act(device, { kind: 'tap', ...at })
++      await wait(SETTLES)
++    }
++    // Where the words really go: a tap can move the focus elsewhere.
++    const focused = await this.#noSecretFocused(device)
++    if (!focused) throw new Error('No field has the focus. Give an element to type into.')
++    check()
++    return this.#did(device, { kind: 'text', text }, 'Typed')
++  }
++
++  async #did(device: string, act: DeviceAct, result: string) {
++    await this.phone.act(device, act)
++    await wait(SETTLES)
++    return { result }
++  }
++  #touch([x, y]: [number, number], to?: [number, number]) {
++    this.#set({ touch: { x, y, ...(to && { to }), count: (this.state.touch?.count ?? 0) + 1 } })
++  }
++
++  /** The element of a ref, where it is now. */
++  async #find(device: string, ref: unknown): Promise<Part> {
++    const known = this.#read?.device === device && typeof ref === 'string' && /^e\d+$/.test(ref) ? this.#read.parts[Number(ref.slice(1)) - 1] : undefined
++    if (!known) throw new Error('There is no such element. Use device_read first.')
++    const { parts } = await this.phone.parts(device)
++    const far = (part: Part) => Math.hypot(part.box.x - known.box.x, part.box.y - known.box.y)
++    const now = parts.filter((part) => same(part, known)).sort((a, b) => far(a) - far(b))[0]
++    if (!now) throw new Error(CHANGED)
++    return now
++  }
++  /** What is pressed at a place. Null: the app says nothing about it. */
++  async #at(device: string, x: number, y: number): Promise<Part | null> {
++    const { parts } = await this.phone.parts(device)
++    const area = ({ box }: Part) => box.width * box.height
++    const here = parts.filter(({ box }) => x >= box.x && x < box.x + box.width && y >= box.y && y < box.y + box.height).sort((a, b) => area(a) - area(b))
++    return here.find(({ presses }) => presses) ?? here[0] ?? null
++  }
++  #mayType(part: Part) {
++    const secret = secretIn(part)
++    if (!secret) return
++    this.#set({ handOver: secret })
++    this.around.tell(`Type ${secret} on ${this.state.device?.name ?? 'the device'}. The agent cannot.`)
++    throw new Error(`This field asks for ${secret}. Only the person can type it, and they were told. Wait for them, then read the screen again.`)
++  }
++  /** The field that has the focus, if there is one. Throws when it is one for the person. */
++  async #noSecretFocused(device: string): Promise<Part | null> {
++    const { parts } = await this.phone.parts(device)
++    const field = parts.find(({ field, focused }) => field && focused) ?? null
++    if (field) this.#mayType(field)
++    if (this.state.handOver) this.#set({ handOver: null })
++    return field
++  }
++
++  async #ask(ask: Omit<DeviceAsk, 'id'>, over: AbortSignal): Promise<void> {
++    const name = this.state.device?.name ?? 'the device'
++    this.#set({ ask: { id: crypto.randomUUID(), ...ask } })
++    this.around.tell(ask.kind === 'control' ? `The agent wants to use ${name}.` : `The agent wants to press${ask.button ? ` “${ask.button}”` : ' a button that pays'} on ${name}.`)
++    let timer: NodeJS.Timeout | undefined
++    let stop = () => {}
++    const say = await new Promise<DeviceSay | null | 'late' | 'over'>((resolve) => {
++      this.#answer = resolve
++      timer = setTimeout(() => resolve('late'), ANSWER_IN)
++      stop = () => resolve('over')
++      over.addEventListener('abort', stop)
++      if (over.aborted) stop()
++    })
++    clearTimeout(timer)
++    over.removeEventListener('abort', stop)
++    this.#answer = undefined
++    this.#set({ ask: null })
++    if (say === 'late') throw new Error(UNANSWERED)
++    if (say === 'over') throw new Error(OVER)
++    if (say === null) throw new Error(TOOK_OVER)
++    if (say === 'deny') throw new Error(ask.kind === 'control' ? DECLINED : 'The person did not allow this payment.')
++  }
++
++  /** The person speaks. An answer counts only for the question it saw. */
++  say(say: DeviceSay, ask?: string) {
++    if (say === 'take-over' || say === 'stop') {
++      this.revoke()
++      if (say === 'stop') this.around.stopSession()
++      return
++    }
++    const asked = this.state.ask
++    if (!asked || asked.id !== ask || (say !== 'deny' && say !== (asked.kind === 'purchase' ? 'buy' : 'allow'))) return
++    this.#answer?.(say)
++  }
++  /** The agent has nothing any more, and asks again next time. */
++  revoke() {
++    this.#epoch++
++    this.#yes.clear()
++    this.#read = null
++    clearTimeout(this.#quiet)
++    this.#answer?.(null)
++    this.#set({ allowed: false, doing: null, ask: null, handOver: null, touch: null })
++  }
++}
++
++/** What is typed into a field changes, and it stays the same field. */
++const same = (a: Part, b: Part) => a.id === b.id && a.type === b.type && a.app === b.app && (a.field || a.text === b.text) && a.description === b.description
++
++/** An element for the agent, without what goes without saying. */
++function said(part: Part, at: number) {
++  const { id, type, text, description, presses, scrolls, field, focused, hint, checked, enabled } = part
++  const { x, y } = middle(part)
++  const secret = field ? secretIn(part) : null
++  return {
++    ref: `e${at + 1}`,
++    type: type.split('.').at(-1),
++    ...(id && { id }),
++    ...(text && !secret && { text }),
++    ...(description && { label: description }),
++    ...(hint && { hint }),
++    x: round(x),
++    y: round(y),
++    ...(presses && { presses }),
++    ...(scrolls && { scrolls }),
++    ...(field && { field }),
++    ...(focused && { focused }),
++    ...(checked !== null && { checked }),
++    ...(!enabled && { enabled }),
++    ...(secret && { secret }),
++  }
++}
+diff --git a/apps/desktop-next/src/main/device/index.ts b/apps/desktop-next/src/main/device/index.ts
+index c12ae40aa..a3060a03c 100644
+--- a/apps/desktop-next/src/main/device/index.ts
++++ b/apps/desktop-next/src/main/device/index.ts
+@@ -1,10 +1,15 @@
+ import { app, type BrowserWindow, BrowserWindow as Windows, type IpcMainInvokeEvent, nativeImage } from 'electron'
+-import type { DeviceAct, DeviceApi, DeviceKey } from '@shared/contract'
++import type { DeviceAct, DeviceApi, DeviceKey, DeviceSay } from '@shared/contract'
++import type { HostToMain } from '@shared/ipc'
++import { tell } from '../host'
+ import type { Handlers } from '../ipc'
++import { log } from '../log'
++import { tellOfAsk } from '../notify'
+ import { jpegOf } from '../web/picture'
+-import { send } from '../windows'
++import { appWindows, send } from '../windows'
+ import { findAdb, read, run, shell } from './adb'
+-import { devicesIn, elementAt, isDevice, typed } from './parse'
++import { type Phone, PhoneAgent } from './agent'
++import { devicesIn, elementAt, isDevice, partsIn, typed } from './parse'
+ import { sizeOf, Watch } from './watch'
+ 
+ // The phone beside a session. A page that was taken over sends anything, so every word is checked here.
+@@ -76,8 +81,86 @@ function inLine<T>(device: string, work: () => Promise<T>): Promise<T> {
+   return next
+ }
+ 
++const act = (device: string, what: DeviceAct) =>
++  inLine(device, async () => {
++    for (const words of await inputOf(device, what)) await shell(device, ['input', ...words])
++  })
++const list = async () => ((await findAdb()) ? { adb: true, devices: devicesIn((await run(['devices', '-l'])).toString()) } : { adb: false, devices: [] })
++async function picture(device: string, most: number) {
++  const taken = nativeImage.createFromBuffer(await read(device, ['screencap', '-p']))
++  if (taken.isEmpty()) throw new Error("The phone didn't send a picture.")
++  return jpegOf(taken, most)
++}
++async function dump(device: string) {
++  const [size, xml] = await Promise.all([sizeOf(device), read(device, ['uiautomator', 'dump', '/dev/tty'], 15_000)])
++  const text = xml.toString()
++  if (!text.includes('<hierarchy')) throw new Error("The screen keeps moving, so its parts can't be read. Wait until it stands still.")
++  return { size, text }
++}
++
++// ---- The agent -------------------------------------------------------------------------------------------------
++
++const phone: Phone = {
++  list: async () => (await list()).devices,
++  act,
++  picture,
++  async open(device, app) {
++    const said = (await shell(device, ['cmd', 'package', 'resolve-activity', '--brief', '-a', 'android.intent.action.MAIN', '-c', 'android.intent.category.LAUNCHER', app])).toString()
++    const activity = said.trim().split('\n').at(-1)!.trim()
++    if (!/^[\w.]+\/[\w.$]+$/.test(activity)) throw new Error(`${app} is not installed on this device, or it has nothing to open.`)
++    await shell(device, ['am', 'start', '-n', activity])
++  },
++  async parts(device) {
++    const { size, text } = await dump(device)
++    return { parts: partsIn(text, size), size }
++  },
++}
++const agents = new Map<string, PhoneAgent>()
++function agentOf(session: string): PhoneAgent {
++  const known = agents.get(session)
++  if (known) return known
++  const agent = new PhoneAgent(session, phone, {
++    changed: (state) => appWindows().forEach((win) => send(win, 'app.device.agent', state)),
++    show: (device) => appWindows().forEach((win) => send(win, 'app.device.wants', { session, device })),
++    tell: (words) => tellOfAsk(session, words),
++    stopSession: () => {
++      log('info', 'the person stopped the agent from the device')
++      tell({ kind: 'stop-session', session })
++    },
++  })
++  agents.set(session, agent)
++  return agent
++}
++const running = new Map<string, AbortController>()
++export function runDeviceTool({ id, session, tool, args }: Extract<HostToMain, { kind: 'tool' }>) {
++  const over = new AbortController()
++  running.set(id, over)
++  agentOf(session)
++    .run(tool, typeof args === 'object' && args !== null ? (args as Record<string, unknown>) : {}, over.signal)
++    .catch((error: unknown) => ({ error: error instanceof Error ? error.message : 'The device could not do that.' }))
++    .then((answer) => {
++      running.delete(id)
++      if (!over.signal.aborted) tell({ kind: 'tool-answer', id, answer })
++    })
++    .catch((error: Error) => log('error', `a device tool: ${error.message}`))
++}
++export const endDeviceTool = (id: string) => running.get(id)?.abort()
++/** Another person: no yes of the last one stays. */
++export function endDeviceAgents() {
++  for (const agent of agents.values()) agent.revoke()
++  agents.clear()
++}
++
++// ---- What a window asks ----------------------------------------------------------------------------------------
++
++const sessionOf = ({ session }: { session?: unknown }): string => {
++  if (typeof session !== 'string' || !session || session.length > 200) throw new Error('There is no such session.')
++  return session
++}
++const SAYS: readonly DeviceSay[] = ['allow', 'buy', 'deny', 'take-over', 'stop']
++
+ export const deviceHandlers: Handlers<keyof DeviceApi> = {
+-  'app.device.list': async () => ((await findAdb()) ? { adb: true, devices: devicesIn((await run(['devices', '-l'])).toString()) } : { adb: false, devices: [] }),
++  'app.device.list': list,
+   'app.device.watch': (params, event: IpcMainInvokeEvent) => {
+     const device = deviceOf(params)
+     const win = Windows.fromWebContents(event.sender)
+@@ -90,25 +173,17 @@ export const deviceHandlers: Handlers<keyof DeviceApi> = {
+     unwatch(win.id)
+     watches.set(win.id, new Watch(device, (name, payload) => send(win, name, payload as never)))
+   },
+-  'app.device.act': async (params) => {
+-    const device = deviceOf(params)
+-    await inLine(device, async () => {
+-      for (const words of await inputOf(device, params.act)) await shell(device, ['input', ...words])
+-    })
+-  },
+-  'app.device.screenshot': async (params) => {
+-    const picture = nativeImage.createFromBuffer(await read(deviceOf(params), ['screencap', '-p']))
+-    if (picture.isEmpty()) throw new Error("The phone didn't send a picture.")
+-    return jpegOf(picture, LARGEST_PICTURE)
+-  },
++  'app.device.act': (params) => act(deviceOf(params), params.act),
++  'app.device.screenshot': (params) => picture(deviceOf(params), LARGEST_PICTURE),
+   'app.device.element': async (params) => {
+-    const device = deviceOf(params)
+     const at = { x: part(params.x), y: part(params.y) }
+-    const [size, xml] = await Promise.all([sizeOf(device), read(device, ['uiautomator', 'dump', '/dev/tty'], 15_000)])
+-    const text = xml.toString()
+-    if (!text.includes('<hierarchy')) throw new Error('The screen keeps moving, so its parts can\'t be read. Wait until it stands still.')
++    const { size, text } = await dump(deviceOf(params))
+     return elementAt(text, at, size)
+   },
++  'app.device.agentOf': (params) => agentOf(sessionOf(params)).state,
++  'app.device.say': (params) => {
++    if (SAYS.includes(params.say)) agentOf(sessionOf(params)).say(params.say, params.ask)
++  },
+ }
+ 
+ app.on('will-quit', () => [...watches.keys()].forEach(unwatch))
+diff --git a/apps/desktop-next/src/main/device/parse.test.ts b/apps/desktop-next/src/main/device/parse.test.ts
+index ffef28627..e17661a7e 100644
+--- a/apps/desktop-next/src/main/device/parse.test.ts
++++ b/apps/desktop-next/src/main/device/parse.test.ts
+@@ -1,6 +1,6 @@
+ import { describe, expect, it } from 'vitest'
+ import { placesOf, sayWhy } from './adb'
+-import { devicesIn, elementAt, isDevice, quoted, sizeIn, typed, videoSize } from './parse'
++import { devicesIn, elementAt, isDevice, partsIn, quoted, sizeIn, typed, videoSize } from './parse'
+ 
+ it('reads the devices', () => {
+   const said = `* daemon started successfully
+@@ -66,3 +66,27 @@ it('says what the person can do', () => {
+   expect(sayWhy('java.lang.SecurityException: Injecting input events requires the caller to have the INJECT_EVENTS permission')).toMatch('Security settings')
+   expect(sayWhy("error: device 'X' not found")).toBe('The phone is no longer connected.')
+ })
++
++it('gives the agent what says or does something, and never what is in a password field', () => {
++  const node = (attrs: string, inside = '') => `<node ${attrs}>${inside}</node>`
++  const xml = `<hierarchy rotation="0">${node(
++    'class="android.widget.FrameLayout" package="com.acme.shop" bounds="[0,0][1000,2000]"',
++    [
++      node('class="android.widget.ScrollView" scrollable="true" bounds="[0,0][1000,1500]"', node('text="Your cart" class="android.widget.TextView" bounds="[0,0][500,100]"')),
++      node('class="android.view.View" clickable="true" bounds="[0,1600][1000,1800]"', node('text="Check out" class="android.widget.TextView" bounds="[400,1650][600,1750]"')),
++      node('text="hunter2" class="android.widget.EditText" password="true" bounds="[0,1500][1000,1600]"'),
++      node('text="Below" class="android.widget.TextView" bounds="[0,2100][500,2200]"'),
++      node('class="android.view.View" bounds="[0,0][10,10]"'),
++    ].join(''),
++  )}</hierarchy>`
++  const parts = partsIn(xml, { width: 1000, height: 2000 })
++  expect(parts.map(({ text, scrolls, presses }) => [text, scrolls, presses])).toEqual([
++    ['', true, false],
++    ['Your cart', false, false],
++    ['Check out', false, true],
++    ['Check out', false, false],
++    ['', false, false],
++  ])
++  expect(JSON.stringify(parts)).not.toContain('hunter2')
++  expect(parts[2]!.box).toEqual({ x: 0, y: 0.8, width: 1, height: 0.1 })
++})
+diff --git a/apps/desktop-next/src/main/device/parse.ts b/apps/desktop-next/src/main/device/parse.ts
+index cae62fcde..62f902b15 100644
+--- a/apps/desktop-next/src/main/device/parse.ts
++++ b/apps/desktop-next/src/main/device/parse.ts
+@@ -51,18 +51,14 @@ const decode = (text: string) =>
+   })
+ 
+ const LONGEST = 300
+-/**
+- * The smallest element of a `uiautomator dump` at a place, with the words in it. A button is often a box without words
+- * around a text: then the box is meant, and says the words of what is inside.
+- */
+-export function elementAt(xml: string, at: { x: number; y: number }, screen: Size): DeviceElement | null {
+-  const x = at.x * screen.width
+-  const y = at.y * screen.height
+-  interface Node {
+-    attrs: Record<string, string>
+-    box: [number, number, number, number]
+-    end: number
+-  }
++interface Node {
++  attrs: Record<string, string>
++  box: [left: number, top: number, right: number, bottom: number]
++  /** Where the nodes after it start: what is between is inside of it. */
++  end: number
++}
++/** The nodes of a `uiautomator dump`, each before what is in it. */
++function nodesIn(xml: string): Node[] {
+   const nodes: Node[] = []
+   const open: Node[] = []
+   for (const tag of xml.matchAll(/<node\b((?:\s+[\w-]+="[^"]*")*)\s*(\/?)>|<\/node>/g)) {
+@@ -77,6 +73,20 @@ export function elementAt(xml: string, at: { x: number; y: number }, screen: Siz
+     nodes.push(node)
+     if (!tag[2]) open.push(node)
+   }
++  return nodes
++}
++/** What it says, with what is inside of it. What is in a password field stays on the phone. */
++const wordsIn = (inside: Node[], name: string) => [...new Set(inside.filter(({ attrs }) => attrs.password !== 'true').map(({ attrs }) => attrs[name]?.trim()).filter(Boolean))].join(' · ').slice(0, LONGEST)
++const partsOf = ([left, top, right, bottom]: Node['box'], { width, height }: Size) => ({ x: left / width, y: top / height, width: (right - left) / width, height: (bottom - top) / height })
++
++/**
++ * The smallest element of a `uiautomator dump` at a place, with the words in it. A button is often a box without words
++ * around a text: then the box is meant, and says the words of what is inside.
++ */
++export function elementAt(xml: string, at: { x: number; y: number }, screen: Size): DeviceElement | null {
++  const x = at.x * screen.width
++  const y = at.y * screen.height
++  const nodes = nodesIn(xml)
+   const area = ({ box: [left, top, right, bottom] }: Node) => (right - left) * (bottom - top)
+   const here = nodes.filter((node) => area(node) > 0 && x >= node.box[0] && x < node.box[2] && y >= node.box[1] && y < node.box[3])
+   // A later one lies over an earlier one of the same size.
+@@ -87,15 +97,63 @@ export function elementAt(xml: string, at: { x: number; y: number }, screen: Siz
+   // Not a whole page that takes presses.
+   const node = pressed && area(pressed) <= (screen.width * screen.height) / 3 ? pressed : leaf
+   const inside = nodes.slice(nodes.indexOf(node), node.end)
+-  // What is in a password field stays on the phone.
+-  const words = (name: string) => [...new Set(inside.filter(({ attrs }) => attrs.password !== 'true').map(({ attrs }) => attrs[name]?.trim()).filter(Boolean))].join(' · ').slice(0, LONGEST)
+-  const [left, top, right, bottom] = node.box
+   return {
+     id: (node.attrs['resource-id'] || leaf.attrs['resource-id'] || '').slice(0, LONGEST),
+     type: (node.attrs.class ?? '').slice(0, LONGEST),
+-    text: words('text'),
+-    description: words('content-desc'),
++    text: wordsIn(inside, 'text'),
++    description: wordsIn(inside, 'content-desc'),
+     app: (node.attrs.package ?? '').slice(0, LONGEST),
+-    box: { x: left / screen.width, y: top / screen.height, width: (right - left) / screen.width, height: (bottom - top) / screen.height },
++    box: partsOf(node.box, screen),
+   }
+ }
++
++/** An element as the agent gets it. */
++export interface Part extends DeviceElement {
++  presses: boolean
++  scrolls: boolean
++  /** A field to type in. */
++  field: boolean
++  focused: boolean
++  password: boolean
++  /** What an empty field asks for. */
++  hint: string
++  checked: boolean | null
++  enabled: boolean
++}
++const MOST_PARTS = 250
++/** The elements that say or do something and are on the screen, in the order of the screen. */
++export function partsIn(xml: string, screen: Size): Part[] {
++  const nodes = nodesIn(xml)
++  return nodes
++    .flatMap((node, at): Part[] => {
++      const { attrs, box } = node
++      const is = (name: string) => attrs[name] === 'true'
++      const [left, top, right, bottom] = box
++      if (right <= Math.max(0, left) || bottom <= Math.max(0, top) || left >= screen.width || top >= screen.height) return []
++      const field = /EditText|AutoComplete/.test(attrs.class ?? '')
++      const does = is('clickable') || is('scrollable') || is('checkable') || field
++      const own = attrs.text?.trim() || attrs['content-desc']?.trim()
++      if (!does && !own && !attrs['resource-id']) return []
++      // A list says what its rows say. Only what is pressed as one thing speaks for what is in it.
++      const inside = is('clickable') && !is('scrollable') ? nodes.slice(at, node.end) : [node]
++      return [
++        {
++          id: (attrs['resource-id'] ?? '').slice(0, LONGEST),
++          type: (attrs.class ?? '').slice(0, LONGEST),
++          text: wordsIn(inside, 'text'),
++          description: wordsIn(inside, 'content-desc'),
++          app: (attrs.package ?? '').slice(0, LONGEST),
++          box: partsOf(box, screen),
++          presses: is('clickable'),
++          scrolls: is('scrollable'),
++          field,
++          focused: is('focused'),
++          password: is('password'),
++          hint: (attrs.hint ?? '').slice(0, LONGEST),
++          checked: is('checkable') ? is('checked') : null,
++          enabled: attrs.enabled !== 'false',
++        },
++      ]
++    })
++    .slice(0, MOST_PARTS)
++}
+diff --git a/apps/desktop-next/src/main/index.ts b/apps/desktop-next/src/main/index.ts
+index 85938ced1..0112c18d4 100644
+--- a/apps/desktop-next/src/main/index.ts
++++ b/apps/desktop-next/src/main/index.ts
+@@ -23,6 +23,8 @@ import { startStoodStill } from './stoodStill'
+ import { hasTray, redrawTray, startTray, type TrayActions } from './tray'
+ import { expectAgents, rememberCrash } from './leftovers'
+ import { checkForUpdates, replaces, restartToUpdate, signed, startUpdates, updateState } from './updates'
++import { endDeviceAgents, endDeviceTool, runDeviceTool } from './device'
++import { isDeviceTool } from './device/agent'
+ import { endBrowsers, endTool, runTool, startBrowsers } from './web'
+ import { ask, frontWindow, newWindow, pageWindows, sendAll, showApp, startWindows } from './windows'
+ 
+@@ -104,11 +106,15 @@ function start() {
+         if (message.kind === 'news') takeNews(message.news)
+         else if (message.kind === 'agents-stopped') agentsStopped()
+         else if (message.kind === 'at-work') atWorkSaid(message.count)
+-        else if (message.kind === 'tool') runTool(message)
+-        else if (message.kind === 'tool-over') endTool(message.id)
++        else if (message.kind === 'tool') (isDeviceTool(message.tool) ? runDeviceTool : runTool)(message)
++        else if (message.kind === 'tool-over') {
++          endTool(message.id)
++          endDeviceTool(message.id)
++        }
+         else if (message.kind === 'account') {
+           // Their websites close first, while they still are this person's.
+           endBrowsers()
++          endDeviceAgents()
+           setPerson(message.scope)
+           // Another person's chat must not wait in the panel.
+           dropPanel()
+diff --git a/apps/desktop-next/src/renderer/src/features/device/Agent.tsx b/apps/desktop-next/src/renderer/src/features/device/Agent.tsx
+new file mode 100644
+index 000000000..97162909a
+--- /dev/null
++++ b/apps/desktop-next/src/renderer/src/features/device/Agent.tsx
+@@ -0,0 +1,59 @@
++import { CreditCard, Smartphone } from 'lucide-react'
++import type { DeviceAgent, DeviceAsk } from '@shared/contract'
++import { tellDevice, useDeviceAgent } from '@/models/device'
++import { Button, Icon, Spinner } from '@/ui'
++import { useAim } from '@/ui/aim'
++
++/** The agent wants to use a device, or to press a button that pays. It waits until the person answers. */
++export function DeviceAskCard({ session }: { session: string }) {
++  const agent = useDeviceAgent(session)
++  return agent?.ask && agent.device ? <Ask session={session} ask={agent.ask} device={agent.device} /> : null
++}
++
++function Ask({ session, ask, device }: { session: string; ask: DeviceAsk; device: NonNullable<DeviceAgent['device']> }) {
++  const pays = ask.kind === 'purchase'
++  const aim = useAim(ask.id)
++  return (
++    <section aria-label={pays ? 'A payment needs your approval' : 'The agent wants to use a device'} className="animate-arrive flex flex-col gap-3 rounded-lg bg-card p-3 shadow-panel ring-1 ring-ring-panel">
++      <div className="flex items-start gap-2.5 px-1 pt-0.5">
++        <Icon icon={pays ? CreditCard : Smartphone} size={16} className="mt-0.5 text-waiting" />
++        <div className="min-w-0">
++          <h3 className="text-sm font-medium [overflow-wrap:anywhere]">{pays ? `Press ${ask.button ? `“${ask.button}”` : 'a button that pays'} on ${device.name}?` : `Let the agent use ${device.name}?`}</h3>
++          <p className="text-sm text-muted-foreground">
++            {pays
++              ? 'It may pay for something. Check the screen first. This approves only this one press.'
++              : `The agent sees everything on ${device.kind === 'phone' ? 'your phone’s screen, notifications too' : 'its screen'}, and can tap, type and open apps. It never types passwords, card numbers or IDs. You allow this device in this session, until you take over.`}
++          </p>
++        </div>
++      </div>
++      <div className="flex flex-wrap items-center justify-end gap-2">
++        <Button size="sm" variant="ghost" onClick={() => void tellDevice(session, 'deny', ask.id)}>
++          Don&apos;t allow
++        </Button>
++        <Button size="sm" variant="primary" {...aim(() => void tellDevice(session, pays ? 'buy' : 'allow', ask.id))}>
++          {pays ? 'Press once' : 'Allow'}
++        </Button>
++      </div>
++    </section>
++  )
++}
++
++/** While the agent may use the device: what it does, and the way to take it back. */
++export function DeviceAgentBar({ session, agent }: { session: string; agent: DeviceAgent }) {
++  const { allowed, doing, handOver } = agent
++  if (!allowed) return null
++  return (
++    <div className="flex min-h-9 shrink-0 flex-wrap items-center gap-1.5 border-b border-border bg-info/8 px-3 py-1 text-sm">
++      {doing && !handOver ? <Spinner size={12} /> : <span className="size-1.5 shrink-0 rounded-full bg-info" />}
++      <span role="status" className="min-w-40 flex-1 truncate">
++        {handOver ? `The agent is waiting for you to type ${handOver}.` : doing ? `Agent: ${doing}` : 'The agent can use this device.'}
++      </span>
++      <Button size="sm" variant="ghost" onClick={() => void tellDevice(session, 'take-over')}>
++        Take over
++      </Button>
++      <Button size="sm" variant="ghost" onClick={() => void tellDevice(session, 'stop')}>
++        Stop
++      </Button>
++    </div>
++  )
++}
+diff --git a/apps/desktop-next/src/renderer/src/features/device/Device.tsx b/apps/desktop-next/src/renderer/src/features/device/Device.tsx
+index 019113109..a062ea2f4 100644
+--- a/apps/desktop-next/src/renderer/src/features/device/Device.tsx
++++ b/apps/desktop-next/src/renderer/src/features/device/Device.tsx
+@@ -2,21 +2,20 @@ import { useQuery } from '@tanstack/react-query'
+ import { useState } from 'react'
+ import { Camera, ChevronLeft, Circle, Smartphone, Square, SquareDashedMousePointer } from 'lucide-react'
+ import type { Device } from '@shared/contract'
+-import { deviceStore } from '@/models/scope'
++import { useDeviceAgent, usePickedDevice } from '@/models/device'
+ import { call } from '@/services/platform'
+ import { Button, EmptyState, IconButton, Select, Skeleton } from '@/ui'
+ import { press, takePicture } from './act'
++import { DeviceAgentBar } from './Agent'
+ import { Screen } from './Screen'
+ 
+-/** The phone the person picked. The same one beside every session: it is on their desk. */
+-const usePicked = deviceStore<{ id?: string }>(() => ({}))
+ const PLATFORM_TOOLS = 'https://developer.android.com/tools/releases/platform-tools'
+ const USB_DEBUGGING = 'https://developer.android.com/studio/debug/dev-options#Enable-debugging'
+ 
+ /** An Android phone or emulator beside the session: its live screen, and the way to show the agent a part of it. */
+ export function DeviceTool({ session }: { session: string }) {
+   const list = useQuery({ queryKey: ['devices'], queryFn: () => call('app.device.list'), refetchInterval: 2_000, retry: false })
+-  const picked = usePicked((s) => s.id)
++  const picked = usePickedDevice((s) => s.id)
+   if (list.isPending)
+     return (
+       <div className="flex flex-col gap-3 p-3" aria-busy aria-label="Looking for devices">
+@@ -38,6 +37,8 @@ const Open = ({ url, children }: { url: string; children: string }) => <Button o
+ function Shown({ session, device, devices }: { session: string; device: Device; devices: Device[] }) {
+   const [picking, setPicking] = useState(false)
+   const ready = device.state === 'ready'
++  const agent = useDeviceAgent(session)
++  const agentHere = agent?.device?.id === device.id ? agent : undefined
+   // Two of one model have the same name.
+   const label = (one: Device) => (devices.some(({ id, name }) => id !== one.id && name === one.name) ? `${one.name} (${one.id})` : one.name)
+   return (
+@@ -45,7 +46,7 @@ function Shown({ session, device, devices }: { session: string; device: Device;
+       <div className="flex h-10 shrink-0 items-center gap-0.5 border-b border-border px-2">
+         <div className="min-w-0 flex-1">
+           {devices.length > 1 ? (
+-            <Select label="Device" className="h-7 max-w-full min-w-0" value={device.id} onValueChange={(id) => usePicked.setState({ id })} options={devices.map((one) => ({ value: one.id, label: label(one) }))} />
++            <Select label="Device" className="h-7 max-w-full min-w-0" value={device.id} onValueChange={(id) => usePickedDevice.setState({ id })} options={devices.map((one) => ({ value: one.id, label: label(one) }))} />
+           ) : (
+             <h3 className="truncate px-1 text-sm">{device.name}</h3>
+           )}
+@@ -53,9 +54,10 @@ function Shown({ session, device, devices }: { session: string; device: Device;
+         <IconButton icon={SquareDashedMousePointer} label={picking ? 'Stop selecting' : 'Select an element for the message'} aria-pressed={picking} active={picking} disabled={!ready} onClick={() => setPicking(!picking)} />
+         <IconButton icon={Camera} label="Add a screenshot to the message" disabled={!ready} onClick={() => void takePicture(session, device.id)} />
+       </div>
++      {agentHere && <DeviceAgentBar session={session} agent={agentHere} />}
+       {ready ? (
+         <>
+-          <Screen session={session} device={device} picking={picking} onPicked={() => setPicking(false)} />
++          <Screen session={session} device={device} touch={agentHere?.touch ?? null} picking={picking} onPicked={() => setPicking(false)} />
+           <div className="flex h-11 shrink-0 items-center justify-center gap-8 border-t border-border">
+             <IconButton icon={ChevronLeft} label="Back" onClick={() => void press(device.id, 'back')} />
+             <IconButton icon={Circle} label="Home" onClick={() => void press(device.id, 'home')} />
+diff --git a/apps/desktop-next/src/renderer/src/features/device/Screen.tsx b/apps/desktop-next/src/renderer/src/features/device/Screen.tsx
+index 12d9293f8..057142f6d 100644
+--- a/apps/desktop-next/src/renderer/src/features/device/Screen.tsx
++++ b/apps/desktop-next/src/renderer/src/features/device/Screen.tsx
+@@ -1,5 +1,5 @@
+ import { type KeyboardEvent, type PointerEvent, useEffect, useRef, useState } from 'react'
+-import type { Device, DeviceElement, Size } from '@shared/contract'
++import type { Device, DeviceAgent, DeviceElement, Size } from '@shared/contract'
+ import { cn } from '@/lib/cn'
+ import { failed, notify } from '@/models/notices'
+ import { call } from '@/services/platform'
+@@ -19,7 +19,7 @@ const WHEEL = 140
+ type Point = [number, number]
+ 
+ /** The phone's screen. It takes the mouse and the keyboard as the phone takes a finger. */
+-export function Screen({ session, device, picking, onPicked }: { session: string; device: Device; picking: boolean; onPicked(): void }) {
++export function Screen({ session, device, touch, picking, onPicked }: { session: string; device: Device; touch: DeviceAgent['touch']; picking: boolean; onPicked(): void }) {
+   const canvas = useRef<HTMLCanvasElement>(null)
+   const [size, setSize] = useState<Size>()
+   const [drawn, setDrawn] = useState(false)
+@@ -81,6 +81,7 @@ export function Screen({ session, device, picking, onPicked }: { session: string
+         style={size && { aspectRatio: `${size.width} / ${size.height}`, width: `min(100cqw, calc(100cqh * ${size.width / size.height}))` }}
+       >
+         <canvas ref={canvas} aria-hidden className="block size-full" />
++        {touch && <AgentTouch key={touch.count} {...touch} />}
+         <Touch session={session} device={device} picking={picking} onPicked={onPicked} />
+       </div>
+       {!drawn && (
+@@ -115,6 +116,29 @@ export function Screen({ session, device, picking, onPicked }: { session: string
+   )
+ }
+ 
++/** How long the agent's press stays on the picture. */
++const TOUCHED = 1_400
++/** Where the agent pressed, for a moment. */
++function AgentTouch({ x, y, to }: NonNullable<DeviceAgent['touch']>) {
++  const [over, setOver] = useState(false)
++  useEffect(() => {
++    const timer = setTimeout(() => setOver(true), TOUCHED)
++    return () => clearTimeout(timer)
++  }, [])
++  const at = ([left, top]: Point) => ({ left: `${left * 100}%`, top: `${top * 100}%` })
++  if (over) return null
++  return (
++    <>
++      {to && (
++        <svg aria-hidden viewBox="0 0 100 100" preserveAspectRatio="none" className="pointer-events-none absolute inset-0 size-full text-info">
++          <line x1={x * 100} y1={y * 100} x2={to[0] * 100} y2={to[1] * 100} stroke="currentColor" strokeWidth={3} strokeLinecap="round" strokeOpacity={0.5} vectorEffect="non-scaling-stroke" />
++        </svg>
++      )}
++      <span aria-hidden data-testid="agent-touch" className="animate-arrive pointer-events-none absolute size-9 -translate-x-1/2 -translate-y-1/2 rounded-full bg-info/30 ring-2 ring-info" style={at(to ?? [x, y])} />
++    </>
++  )
++}
++
+ function Touch({ session, device, picking, onPicked }: { session: string; device: Device; picking: boolean; onPicked(): void }) {
+   const { id, name } = device
+   const down = useRef<{ at: Point; since: number }>(undefined)
+diff --git a/apps/desktop-next/src/renderer/src/features/device/register.ts b/apps/desktop-next/src/renderer/src/features/device/register.ts
+index 5f89e2786..260f6cbfe 100644
+--- a/apps/desktop-next/src/renderer/src/features/device/register.ts
++++ b/apps/desktop-next/src/renderer/src/features/device/register.ts
+@@ -1,7 +1,7 @@
+ import { Smartphone } from 'lucide-react'
+ import { useNavigation } from '@/models/navigation'
+ import { toggleTool } from '@/models/pane'
+-import { defineCommand, defineTool, part } from '@/models/registry'
++import { defineCommand, defineSlot, defineTool, part } from '@/models/registry'
+ import { sessionOf } from '@/models/sessions'
+ import { platform } from '@/services/platform'
+ 
+@@ -9,3 +9,4 @@ const open = () => sessionOf(useNavigation.getState().route)
+ 
+ defineTool({ id: 'device', label: 'Device', icon: Smartphone, order: 35, when: () => platform().has.desktop, component: part(() => import('./Device').then((m) => m.DeviceTool)) })
+ defineCommand({ id: 'device.toggle', label: 'Show the device', icon: Smartphone, words: 'phone android emulator mobile adb', group: 'Session', when: () => platform().has.desktop && !!open(), run: () => toggleTool(open()!, 'device') })
++defineSlot({ slot: 'session.tray', id: 'device.ask', order: 11, component: part(() => import('./Agent').then((m) => m.DeviceAskCard)) })
+diff --git a/apps/desktop-next/src/renderer/src/models/device.ts b/apps/desktop-next/src/renderer/src/models/device.ts
+new file mode 100644
+index 000000000..a4300fb69
+--- /dev/null
++++ b/apps/desktop-next/src/renderer/src/models/device.ts
+@@ -0,0 +1,33 @@
++import { useEffect } from 'react'
++import type { DeviceAgent, DeviceSay } from '@shared/contract'
++import { call, on, platform } from '@/services/platform'
++import { failed } from './notices'
++import { deviceStore, scopedStore } from './scope'
++import { surface } from './surface'
++import { touched } from './workbench/follow'
++
++// The phone beside a session, and what the session's agent does on it, as main has it (src/main/device).
++
++/** The phone the person picked, or the one an agent uses. The same one beside every session: it is on their desk. */
++export const usePickedDevice = deviceStore<{ id?: string }>(() => ({}))
++
++const useAgents = scopedStore<Record<string, DeviceAgent | undefined>>(() => ({}))
++export function useDeviceAgent(session: string): DeviceAgent | undefined {
++  useEffect(() => {
++    if (!platform().has.desktop || surface !== 'app' || useAgents.getState()[session]) return
++    // What came meanwhile is newer.
++    void call('app.device.agentOf', { session }).then((state) => useAgents.setState((all) => (all[session] ? {} : { [session]: state })), () => {})
++  }, [session])
++  return useAgents((all) => all[session])
++}
++export const tellDevice = (session: string, say: DeviceSay, ask?: string) => call('app.device.say', { session, say, ask }).catch(failed("Couldn't answer the agent"))
++
++export function startDevice() {
++  if (!platform().has.desktop || surface !== 'app') return
++  on('app.device.agent', (state) => useAgents.setState({ [state.session]: state }))
++  on('app.device.wants', ({ session, device }) => {
++    usePickedDevice.setState({ id: device })
++    // The pane goes there as it follows the agent: one the person hid stays hidden, with a dot.
++    touched(session, { tool: 'device' })
++  })
++}
+diff --git a/apps/desktop-next/src/renderer/src/models/start.ts b/apps/desktop-next/src/renderer/src/models/start.ts
+index bf0205e14..e3affa373 100644
+--- a/apps/desktop-next/src/renderer/src/models/start.ts
++++ b/apps/desktop-next/src/renderer/src/models/start.ts
+@@ -4,6 +4,7 @@ import { setAuth, useAccount } from './account'
+ import { setLocal, takeCloudOff, useCloudOff } from './connection'
+ import { startDesktop } from './desktop'
+ import { surface } from './surface'
++import { startDevice } from './device'
+ import { startWeb } from './web'
+ import { startNavigation, useNavigation } from './navigation'
+ import { markSeen, startArrangement } from './sessions/arrangement'
+@@ -85,6 +86,7 @@ export function startModels() {
+   // Once the app rests: it adds nothing to the start.
+   if (surface === 'app' && !platform().has.desktop) requestIdleCallback(() => void import('./activity').then((m) => m.startActivity(), () => {}))
+   startWeb()
++  startDevice()
+   useLists.subscribe(see)
+   useNavigation.subscribe(see)
+   // In a tiny window the sidebar lies over the page, and what was picked in it is under it.
+diff --git a/apps/desktop-next/src/renderer/src/models/workbench/follow.ts b/apps/desktop-next/src/renderer/src/models/workbench/follow.ts
+index 98601054a..2b037e32b 100644
+--- a/apps/desktop-next/src/renderer/src/models/workbench/follow.ts
++++ b/apps/desktop-next/src/renderer/src/models/workbench/follow.ts
+@@ -9,7 +9,7 @@ import { filesView, openFile } from './files'
+ // stays where it is, and counts what it did not show.
+ 
+ export interface Target {
+-  tool: 'changes' | 'files' | 'agents' | 'commands' | 'browser' | 'artifacts'
++  tool: 'changes' | 'files' | 'agents' | 'commands' | 'browser' | 'device' | 'artifacts'
+   /** The file, for changes and files. */
+   path?: string
+   line?: number
+diff --git a/apps/desktop-next/src/shared/contract/device.ts b/apps/desktop-next/src/shared/contract/device.ts
+index b1ff259fa..67173d6e3 100644
+--- a/apps/desktop-next/src/shared/contract/device.ts
++++ b/apps/desktop-next/src/shared/contract/device.ts
+@@ -41,6 +41,32 @@ export interface DeviceElement {
+   box: { x: number; y: number; width: number; height: number }
+ }
+ 
++/** What the agent waits for the person to say. */
++export interface DeviceAsk {
++  id: string
++  kind: 'control' | 'purchase'
++  /** `purchase`: the button's words, and the price if it says one. */
++  button?: string
++  price?: string | null
++}
++/** The agent of a session on a device. */
++export interface DeviceAgent {
++  session: string
++  /** The device it asks for, or uses. Null: it did not use one yet. */
++  device: { id: string; name: string; kind: Device['kind'] } | null
++  /** It has the person's yes for `device`. */
++  allowed: boolean
++  /** What it does now, such as `Tapping “Pay”`. */
++  doing: string | null
++  ask: DeviceAsk | null
++  /** What only the person may type, such as `a password`. */
++  handOver: string | null
++  /** Where it pressed last, as parts of the screen. `count` goes up with each press. */
++  touch: { x: number; y: number; to?: [number, number]; count: number } | null
++}
++/** `allow`, `buy` and `deny` answer `ask`. `take-over` takes back what was allowed. `stop` also ends the agent's turn. */
++export type DeviceSay = 'allow' | 'buy' | 'deny' | 'take-over' | 'stop'
++
+ export interface DeviceApi {
+   'app.device.list': { params: void; result: DeviceList }
+   /** Sends this window the screen as it changes (`app.device.video`), until `on: false`. One device for each window. */
+@@ -50,8 +76,14 @@ export interface DeviceApi {
+   'app.device.screenshot': { params: { device: string }; result: string }
+   /** The smallest thing at this place. Null: the app says nothing about it. */
+   'app.device.element': { params: { device: string; x: number; y: number }; result: DeviceElement | null }
++  /** What the session's agent does on a device. Changes come as `app.device.agent`. */
++  'app.device.agentOf': { params: { session: string }; result: DeviceAgent }
++  'app.device.say': { params: { session: string; say: DeviceSay; ask?: string }; result: void }
+ }
+ export interface DeviceEvents {
++  'app.device.agent': DeviceAgent
++  /** The agent starts to use a device: the pane goes there. */
++  'app.device.wants': { session: string; device: string }
+   /** A picture of the video, H.264 with start codes. `key`: it needs none before it. `size`: of the phone's screen now. */
+   'app.device.video': { device: string; data: Uint8Array; key: boolean; size: Size }
+   /** The video starts over: what comes next is a key picture. `error`: it does not go on, and why, for the person. */
+diff --git a/crates/nexus-host/src/cloud_browser/mod.rs b/crates/nexus-host/src/cloud_browser/mod.rs
+index 9329751bd..0fa3b3478 100644
+--- a/crates/nexus-host/src/cloud_browser/mod.rs
++++ b/crates/nexus-host/src/cloud_browser/mod.rs
+@@ -28,7 +28,7 @@ use std::sync::{Arc, Mutex, MutexGuard, Weak};
+ use std::time::{Duration, Instant};
+ 
+ use nexus_workbench::browser_routing::machine::{EVENT, Frame, FrameAsk, Tabs};
+-use nexus_workbench::browser_routing::server;
++use nexus_workbench::browser_routing::{is_device_tool, server};
+ use nexus_workbench::lease::{Claim, Work};
+ use serde_json::{Value, json};
+ 
+@@ -135,11 +135,16 @@ impl Browsers {
+     }
+ 
+     pub(crate) async fn answer_async(&self, thread: &str, message: &Value) -> Value {
+-        server::handle(message, env!("CARGO_PKG_VERSION"), |name, args| async move {
++        let mut answer = server::handle(message, env!("CARGO_PKG_VERSION"), |name, args| async move {
+             self.perform(thread, &name, &args).await
+         })
+         .await
+-        .unwrap_or(Value::Null)
++        .unwrap_or(Value::Null);
++        // The person's phone is at their own computer.
++        if let Some(tools) = answer["result"]["tools"].as_array_mut() {
++            tools.retain(|tool| !tool["name"].as_str().is_some_and(is_device_tool));
++        }
++        answer
+     }
+ 
+     async fn perform(&self, thread: &str, name: &str, args: &Value) -> Result<Value, String> {
+diff --git a/crates/nexus-host/src/v2/tools.rs b/crates/nexus-host/src/v2/tools.rs
+index 12e01fc50..c4130983d 100644
+--- a/crates/nexus-host/src/v2/tools.rs
++++ b/crates/nexus-host/src/v2/tools.rs
+@@ -43,7 +43,10 @@ fn relayed(relay: &AppRelay) -> Vec<Listed> {
+     } else {
+         &[Feature::Browser]
+     };
+-    let browser = browser_routing::tool_definitions().into_iter();
++    let cloud = relay.browsers().is_some();
++    let browser = browser_routing::tool_definitions()
++        .into_iter()
++        .filter(|tool| !(cloud && tool["name"].as_str().is_some_and(browser_routing::is_device_tool)));
+     tools.extend(browser.filter_map(|definition| listed(definition, Some(BROWSER), needs)));
+     tools
+ }
+diff --git a/crates/nexus-workbench/src/browser_routing.rs b/crates/nexus-workbench/src/browser_routing.rs
+index a6e903c8d..0c44c0aba 100644
+--- a/crates/nexus-workbench/src/browser_routing.rs
++++ b/crates/nexus-workbench/src/browser_routing.rs
+@@ -124,6 +124,11 @@ pub fn is_nexus_tool(name: &str) -> bool {
+     split(name).is_some_and(|(server, _)| server == BROWSER)
+ }
+ 
++/// Whether `name`, as its server lists it, is a tool for the person's phone.
++pub fn is_device_tool(name: &str) -> bool {
++    name.starts_with("device_")
++}
++
+ /// Whether `name` is a browser tool outside the Nexus browser.
+ pub fn outside_tool(name: &str) -> bool {
+     let Some((server, tool)) = split(name) else {
+diff --git a/crates/nexus-workbench/src/browser_routing/instructions.txt b/crates/nexus-workbench/src/browser_routing/instructions.txt
+index 613b807ce..850196fcd 100644
+--- a/crates/nexus-workbench/src/browser_routing/instructions.txt
++++ b/crates/nexus-workbench/src/browser_routing/instructions.txt
+@@ -2,3 +2,4 @@ Use Nexus's browser tools (the nexus_browser server: browser_open, browser_read,
+ Do not use another browser for these tasks: another MCP server's browser tools (Playwright, Chrome DevTools, Puppeteer, Claude in Chrome), a browser automation script, or a headless browser started from the terminal. A project's own end-to-end test suite is a test command, not a browser task.
+ When the Nexus browser tools cannot do a step, call browser_bypass first. Name the missing capability and give the technical reason. Then use the other browser for that step, and go back to the Nexus browser tools after it. The conversation shows the reason, and Nexus can refuse other browser tools until a bypass is recorded.
+ Waiting for the person's Allow, declined access, the person's take-over, a slow page or preference never justify a bypass. Report those to the person instead. When this session has no Nexus browser tools, use the browser tools it has and say so.
++To see or use an app on an Android phone or emulator, use the same server's device tools: device_list, device_read, device_tap and the others it lists. The person sees the device beside the session. Build and install the app with the project's own commands, then check your change on the device.
+diff --git a/crates/nexus-workbench/src/browser_routing/server.rs b/crates/nexus-workbench/src/browser_routing/server.rs
+index 933a95d1e..d6f433505 100644
+--- a/crates/nexus-workbench/src/browser_routing/server.rs
++++ b/crates/nexus-workbench/src/browser_routing/server.rs
+@@ -28,6 +28,7 @@ pub fn route(name: &str, args: &Value) -> Result<(&'static str, Option<String>),
+         "browser_back" => "back",
+         "browser_forward" => "forward",
+         "browser_reload" => "reload",
++        _ if super::is_device_tool(name) => return Err("This Nexus app shows no Android devices.".into()),
+         _ => return Err("Unknown browser tool.".into()),
+     };
+     let tab = match &args["tab"] {
+@@ -93,7 +94,7 @@ where
+     }
+     let params = &message["params"];
+     let name = params["name"].as_str().unwrap_or_default().to_string();
+-    let screenshot = name == "browser_screenshot";
++    let screenshot = matches!(name.as_str(), "browser_screenshot" | "device_screenshot");
+     // A bypass touches no browser: the workbench reads it from the call and shows it in the conversation.
+     let answer = if name == super::BYPASS_TOOL {
+         super::bypass_answer(&params["arguments"])
+diff --git a/crates/nexus-workbench/src/browser_routing/server_tests.rs b/crates/nexus-workbench/src/browser_routing/server_tests.rs
+index a3387a2d3..3ddfb61a7 100644
+--- a/crates/nexus-workbench/src/browser_routing/server_tests.rs
++++ b/crates/nexus-workbench/src/browser_routing/server_tests.rs
+@@ -44,7 +44,7 @@ async fn answers_the_protocol_and_shows_a_screenshot_as_an_image() {
+     })
+     .await
+     .expect("an answer");
+-    assert_eq!(list["result"]["tools"].as_array().map(Vec::len), Some(12));
++    assert_eq!(list["result"]["tools"].as_array().map(Vec::len), Some(20));
+     let shot = handle(
+         &json!({"id":3,"method":"tools/call","params":{"name":"browser_screenshot","arguments":{}}}),
+         "1.0",
+@@ -122,3 +122,17 @@ fn a_scripts_answer_is_its_value_or_its_error() {
+     let wrapped = script("window.__nxPreview = {};", "window.__nxPreview.read()");
+     assert!(wrapped.contains("window.__nxPreview = {};") && wrapped.contains("window.__nxPreview.read()"));
+ }
++
++#[tokio::test]
++async fn a_picture_of_a_phone_is_an_image_and_another_app_says_it_has_no_phone() {
++    let shot = handle(
++        &json!({"id":1,"method":"tools/call","params":{"name":"device_screenshot","arguments":{}}}),
++        "1.0",
++        |_, _| async { Ok(json!({"mediaType":"image/jpeg","data":"AAAA"})) },
++    )
++    .await
++    .expect("an answer");
++    assert_eq!(shot["result"]["content"][0]["type"], "image");
++    let refused = route("device_tap", &json!({"element":"e1"})).expect_err("no phone");
++    assert!(refused.contains("no Android devices"), "{refused}");
++}
+diff --git a/crates/nexus-workbench/src/browser_routing/tools.rs b/crates/nexus-workbench/src/browser_routing/tools.rs
+index 8ee8ffdc6..0c312a986 100644
+--- a/crates/nexus-workbench/src/browser_routing/tools.rs
++++ b/crates/nexus-workbench/src/browser_routing/tools.rs
+@@ -1,6 +1,6 @@
+ use serde_json::{Value, json};
+ 
+-/// The tools, as `tools/list` gives them. Every page tool names a tab (from `browser_tabs`); without one, the tab on
++/// The tools, as `tools/list` gives them: the browser's, and those of a phone. Every page tool names a tab (from `browser_tabs`); without one, the tab on
+ /// screen.
+ pub fn tool_definitions() -> Vec<Value> {
+     let tab = json!({"type":"string","maxLength":64,"description":"The tab's id from browser_tabs. Default: this session's active agent tab, or its visible tab before first use."});
+@@ -20,4 +20,25 @@ pub fn tool_definitions() -> Vec<Value> {
+         json!({"name":"browser_new_tab","description":"Open an HTTP or HTTPS address in a new authorized session tab. Keep it in the background when the pane is hidden. Returns the tab's id. The source tab must allow agent control.","inputSchema":{"type":"object","properties":{"url":{"type":"string"}},"required":["url"],"additionalProperties":false}}),
+         super::bypass_definition(),
+     ]
++    .into_iter()
++    .chain(device_definitions())
++    .collect()
++}
++
++/// The person's Android phone or emulator beside the session. Only an app on their computer reaches one, so it answers
++/// these as it answers the browser's: one server, one way to ask the person, one way to take it back.
++fn device_definitions() -> Vec<Value> {
++    let device = json!({"type":"string","maxLength":128,"description":"The device's id from device_list. Default: the one this session uses, or the only one that is connected."});
++    let element = json!({"type":"string","maxLength":16,"description":"An element's ref from the last device_read, such as e12."});
++    let only_device = json!({"type":"object","properties":{"device":device},"additionalProperties":false});
++    vec![
++        json!({"name":"device_list","description":"List the Android phones and emulators that are connected to the person's computer, and whether this session may use each.","inputSchema":{"type":"object","properties":{},"additionalProperties":false},"annotations":{"readOnlyHint":true}}),
++        json!({"name":"device_read","description":"Read the screen of an Android phone or emulator: the app in front, and each element with its ref, resource ID, text, accessibility label and place. On first use, Nexus asks the person and waits for their answer. Prefer this to device_screenshot for finding what to press.","inputSchema":only_device,"annotations":{"readOnlyHint":true}}),
++        json!({"name":"device_screenshot","description":"See the device's screen as a picture. Use it to check colors, layout and what an app does not describe.","inputSchema":only_device,"annotations":{"readOnlyHint":true}}),
++        json!({"name":"device_tap","description":"Tap an element by its ref from device_read. For something device_read does not list, give x and y as parts of the screen, from 0 to 1. A tap that pays asks the person first. The screen may change: read it again before the next tap.","inputSchema":{"type":"object","properties":{"element":element,"x":{"type":"number","minimum":0,"maximum":1},"y":{"type":"number","minimum":0,"maximum":1},"device":device},"additionalProperties":false}}),
++        json!({"name":"device_type","description":"Type into the field that has the focus, or into the element given. Plain letters, digits and signs only. Never types a password, card number or ID: the person does that.","inputSchema":{"type":"object","properties":{"text":{"type":"string","maxLength":2000},"element":element,"device":device},"required":["text"],"additionalProperties":false}}),
++        json!({"name":"device_scroll","description":"Scroll the screen, or the element given. `down` shows what is below.","inputSchema":{"type":"object","properties":{"direction":{"type":"string","enum":["up","down","left","right"]},"element":element,"device":device},"required":["direction"],"additionalProperties":false}}),
++        json!({"name":"device_key","description":"Press a key of the device.","inputSchema":{"type":"object","properties":{"key":{"type":"string","enum":["back","home","recents","enter","delete","wake"]},"device":device},"required":["key"],"additionalProperties":false}}),
++        json!({"name":"device_open","description":"Open an installed app by its package name, such as com.example.app. To build and install the project's app, use its own commands in the terminal.","inputSchema":{"type":"object","properties":{"app":{"type":"string","maxLength":200},"device":device},"required":["app"],"additionalProperties":false}}),
++    ]
+ }
+diff --git a/crates/nexus-workbench/src/driver.rs b/crates/nexus-workbench/src/driver.rs
+index 15f003a3d..755c80c0b 100644
+--- a/crates/nexus-workbench/src/driver.rs
++++ b/crates/nexus-workbench/src/driver.rs
+@@ -917,6 +917,9 @@ mod tests {
+             "nexus_browser__browser_read",
+             "nexus_browser__browser_screenshot",
+             "nexus_browser__browser_type",
++            "nexus_browser__device_list",
++            "nexus_browser__device_read",
++            "nexus_browser__device_tap",
+         ]);
+         assert_eq!(actual, expected, "Qualified tool names in session guidance changed");
+         assert!(
+diff --git a/crates/nexus-workbench/src/mcp_servers/antigravity_grants.rs b/crates/nexus-workbench/src/mcp_servers/antigravity_grants.rs
+index 610f95185..2ab53d7b1 100644
+--- a/crates/nexus-workbench/src/mcp_servers/antigravity_grants.rs
++++ b/crates/nexus-workbench/src/mcp_servers/antigravity_grants.rs
+@@ -117,6 +117,9 @@ mod tests {
+             "mcp(nexus_browser/browser_console)",
+             "mcp(nexus_browser/browser_read)",
+             "mcp(nexus_browser/browser_tabs)",
++            "mcp(nexus_browser/device_list)",
++            "mcp(nexus_browser/device_read)",
++            "mcp(nexus_browser/device_screenshot)",
+         ];
+ 
+         assert_eq!(antigravity_allow_rules(), expected);
+diff --git a/crates/nexus-workbench/tests/fixtures/grok-session-rules.txt b/crates/nexus-workbench/tests/fixtures/grok-session-rules.txt
+index 7aa4d6226..dbd9c5563 100644
+--- a/crates/nexus-workbench/tests/fixtures/grok-session-rules.txt
++++ b/crates/nexus-workbench/tests/fixtures/grok-session-rules.txt
+@@ -16,6 +16,7 @@ Use Nexus's browser tools (the nexus_browser server: nexus_browser__browser_open
+ Do not use another browser for these tasks: another MCP server's browser tools (Playwright, Chrome DevTools, Puppeteer, Claude in Chrome), a browser automation script, or a headless browser started from the terminal. A project's own end-to-end test suite is a test command, not a browser task.
+ When the Nexus browser tools cannot do a step, call nexus_browser__browser_bypass first. Name the missing capability and give the technical reason. Then use the other browser for that step, and go back to the Nexus browser tools after it. The conversation shows the reason, and Nexus can refuse other browser tools until a bypass is recorded.
+ Waiting for the person's Allow, declined access, the person's take-over, a slow page or preference never justify a bypass. Report those to the person instead. When this session has no Nexus browser tools, use the browser tools it has and say so.
++To see or use an app on an Android phone or emulator, use the same server's device tools: nexus_browser__device_list, nexus_browser__device_read, nexus_browser__device_tap and the others it lists. The person sees the device beside the session. Build and install the app with the project's own commands, then check your change on the device.
+ 
+ Nexus co-author: when a commit you make ends with `Co-authored-by: Nexus CLI` or `Co-authored-by: Nexus Desktop`, a Nexus git hook added that line on purpose, so Nexus can count the work done in it. Your own co-author line stays. Keep the commit as it is: do not amend it, skip the hook, or remove the Nexus line. If the person wants it off, tell them: Settings › This computer › App in Nexus Desktop, or `git config --global hook.nexus-commit-trailer.enabled false`.
+ 
+-- 
+2.43.0
+
